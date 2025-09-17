@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Tractor Runner — игра</title>
+<style>
+  html,body{height:100%;margin:0;background:#87CEEB;}
+  .container{display:flex;align-items:center;justify-content:center;height:100%;}
+  canvas{background:linear-gradient(#87CEEB 0%, #cde8ff 40%, #9fe37a 41%, #6fbf4a 100%);box-shadow:0 8px 24px rgba(0,0,0,0.2);border-radius:8px}
+  .info{position:fixed;left:10px;top:10px;background:rgba(255,255,255,0.85);padding:8px 10px;border-radius:6px;font-family:Segoe UI,Roboto,Arial,sans-serif}
+  .controls{position:fixed;right:10px;top:10px;background:rgba(255,255,255,0.85);padding:8px;border-radius:6px;font-family:Segoe UI,Roboto,Arial,sans-serif}
+  button{padding:6px 10px;border-radius:6px;border:1px solid #ccc;background:#fff;cursor:pointer}
+</style>
+</head>
+<body>
+<div class="info">Пробел / ↑ — прыгнуть • ↓ — пригнуться • R — перезапуск</div>
+<div class="controls"><button id="pauseBtn">Пауза</button></div>
+<div class="container">
+  <canvas id="game" width="900" height="260"></canvas>
+</div>
+<script>
+// Tractor Runner — исправленная версия
+// Исправления (по запросу):
+// - Работает пригибание (crouch) — хитбокс уменьшается и смещается вниз
+// - Прыжок позволяет перепрыгивать тюки/камни
+// - Частота появления препятствий как в Dino Runner (таймер времени), первое препятствие появляется быстро
+// - Обновление позиций независимое от dt (консистентная физика)
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const W = canvas.width, H = canvas.height;
+let baseSpeed = 6; // px/frame, увеличивается постепенно
+let speed = baseSpeed;
+let gravity = 0.9; // px/frame^2
+let gameOver = false;
+let paused = false;
+let score = 0;
+let highScore = 0;
+
+const groundY = H - 40;
+
+// Игрок — трактор
+const tractor = {
+  x: 80,
+  // y — верхняя координата корпуса (top)
+  y: groundY - 40, // start so that body bottom aligns with ground
+  vy: 0,
+  w: 80,
+  h: 40,
+  onGround: true,
+  crouch: false,
+  draw() {
+    const tX = this.x;
+    // draw parameters change on crouch (visually shorter)
+    const drawH = this.crouch ? (this.h - 12) : this.h;
+    const drawY = this.y + (this.h - drawH); // push down when crouched
+
+    ctx.save();
+    // shadow
+    ctx.fillStyle = 'rgba(0,0,0,0.15)';
+    ctx.beginPath(); ctx.ellipse(tX+40, drawY+drawH+14, 44, 9, 0, 0, Math.PI*2); ctx.fill();
+    // body
+    ctx.fillStyle = '#d22b2b';
+    roundRect(ctx, tX, drawY-6, this.w, drawH+6, 6, true, false);
+    // cabin
+    ctx.fillStyle = '#ff6464';
+    ctx.fillRect(tX+38, drawY-22, 34, 18);
+    // window
+    ctx.fillStyle = '#bfe8ff';
+    ctx.fillRect(tX+40, drawY-20, 28, 14);
+    // wheels (position depend on drawH)
+    drawWheel(tX+18, drawY+drawH+6, 20);
+    drawWheel(tX+62, drawY+drawH+6, 24);
+    // label
+    ctx.fillStyle = 'black';
+    ctx.font = '12px sans-serif';
+    ctx.fillText('RSM 2400', tX+8, drawY+10);
+    ctx.restore();
+  }
+};
+
+function drawWheel(cx, cy, r){
+  ctx.save();
+  ctx.beginPath(); ctx.fillStyle='black'; ctx.arc(cx, cy, r, 0, Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.fillStyle='rgba(255,255,255,0.06)'; ctx.arc(cx, cy, r-6, 0, Math.PI*2); ctx.fill();
+  ctx.restore();
+}
+
+function roundRect(ctx, x, y, w, h, r, fill, stroke){
+  if (typeof r === 'undefined') r = 5;
+  ctx.beginPath();
+  ctx.moveTo(x+r, y);
+  ctx.arcTo(x+w, y, x+w, y+h, r);
+  ctx.arcTo(x+w, y+h, x, y+h, r);
+  ctx.arcTo(x, y+h, x, y, r);
+  ctx.arcTo(x, y, x+w, y, r);
+  ctx.closePath();
+  if (fill) ctx.fill();
+  if (stroke) ctx.stroke();
+}
+
+// Фон
+let clouds = [];
+let trees = [];
+function spawnCloud(){ clouds.push({x: W+Math.random()*200, y: 16+Math.random()*44, w: 60+Math.random()*80, speed: 0.6+Math.random()*0.6}); }
+function spawnTree(){ trees.push({x: W+Math.random()*400, y: groundY-20 - (Math.random()*20), h:50+Math.random()*40, speed:1.4}); }
+for(let i=0;i<3;i++) spawnCloud();
+for(let i=0;i<4;i++) spawnTree();
+
+// Obstacles
+class Obstacle{
+  constructor(type){
+    this.type = type; this.x = W + 10 + Math.random()*60; this.passed=false;
+    if(type==='hay') { this.w=36; this.h=28; }
+    if(type==='rock'){ this.w=28; this.h=20; }
+    if(type==='log'){ this.w=70; this.h=22; }
+  }
+  draw(){
+    ctx.save();
+    const top = groundY - this.h;
+    if(this.type==='hay'){
+      ctx.fillStyle='#d1b24a';
+      roundRect(ctx,this.x, top, this.w, this.h,4,true,false);
+      ctx.strokeStyle='rgba(0,0,0,0.08)'; ctx.lineWidth=1;
+      for(let i=0;i<3;i++){ ctx.beginPath(); ctx.moveTo(this.x+6+i*8, top+4); ctx.lineTo(this.x+6+i*8, groundY-4); ctx.stroke(); }
+    } else if(this.type==='rock'){
+      ctx.fillStyle='#7a7a7a'; ctx.beginPath(); ctx.moveTo(this.x, top+6); ctx.lineTo(this.x+14, top-10); ctx.lineTo(this.x+26, top+2); ctx.lineTo(this.x+this.w, top+10); ctx.closePath(); ctx.fill();
+    } else if(this.type==='log'){
+      ctx.fillStyle='#8b5a2b'; roundRect(ctx,this.x, top+6, this.w, this.h-6,6,true,false);
+      ctx.fillStyle='rgba(0,0,0,0.06)'; ctx.beginPath(); ctx.ellipse(this.x+this.w-8, top+12, 6,4,0,0,Math.PI*2); ctx.fill();
+    }
+    ctx.restore();
+  }
+  update(){
+    // Объекты сдвигаются по экрану со скоростью speed (px/frame)
+    this.x -= Math.max(1, Math.round(speed));
+  }
+}
+
+let obstacles = [];
+let lastSpawn = performance.now();
+let spawnInterval = 1200; // ms base
+
+function spawnObstacle(){
+  const r = Math.random();
+  let type = 'hay';
+  if(r<0.2) type='log'; else if(r<0.45) type='rock';
+  obstacles.push(new Obstacle(type));
+}
+
+// Input
+let keys = {};
+window.addEventListener('keydown', e=>{
+  if(e.code==='Space' || e.code==='ArrowUp'){ e.preventDefault(); jump(); }
+  if(e.code==='ArrowDown'){ tractor.crouch = true; }
+  if(e.key && e.key.toLowerCase()==='r'){ resetGame(); }
+  if(e.code==='KeyP'){ togglePause(); }
+  keys[e.code]=true;
+});
+window.addEventListener('keyup', e=>{ if(e.code==='ArrowDown') tractor.crouch=false; keys[e.code]=false; });
+
+function jump(){ if(gameOver||paused) return; if(tractor.onGround){ tractor.vy = -16; tractor.onGround=false; } }
+
+function togglePause(){ paused = !paused; document.getElementById('pauseBtn').innerText = paused ? 'Возобновить' : 'Пауза'; }
+document.getElementById('pauseBtn').addEventListener('click', togglePause);
+
+// Коллизии — хитбокс отдельный от отрисовки
+function collides(o){
+  const hitX = tractor.x + 6; // small inset
+  const hitW = tractor.w - 12;
+  const hitY = tractor.y + (tractor.crouch ? 12 : 0);
+  const hitH = tractor.h - (tractor.crouch ? 18 : 0);
+
+  const ox = o.x;
+  const oy = groundY - o.h;
+  const ow = o.w;
+  const oh = o.h;
+
+  return !(hitX + hitW < ox || hitX > ox + ow || hitY + hitH < oy || hitY > oy + oh);
+}
+
+// Main loop (frame-based)
+function loop(now){
+  if(!paused) update(now);
+  draw();
+  requestAnimationFrame(loop);
+}
+
+function update(now){
+  if(gameOver) return;
+
+  // physics (frame-based)
+  tractor.vy += gravity;
+  tractor.y += tractor.vy;
+  // ground collision
+  if(tractor.y >= groundY - tractor.h){ tractor.y = groundY - tractor.h; tractor.vy = 0; tractor.onGround = true; }
+
+  // spawn logic (time based, like Dino)
+  if(now - lastSpawn > spawnInterval + Math.random()*900){
+    spawnObstacle();
+    lastSpawn = now;
+  }
+
+  // update obstacles
+  for(let i=obstacles.length-1;i>=0;i--){
+    obstacles[i].update();
+    if(obstacles[i].x + obstacles[i].w < -50) obstacles.splice(i,1);
+  }
+
+  // parallax
+  for(let c of clouds){ c.x -= c.speed*(speed/8); if(c.x < -120) c.x = W+Math.random()*200; }
+  for(let t of trees){ t.x -= t.speed*(speed/12); if(t.x < -200) t.x = W + Math.random()*400; }
+
+  // score & difficulty
+  score += 0.1 * (speed/baseSpeed);
+  // increase speed slowly
+  if(Math.floor(score) % 50 === 0) speed = baseSpeed + Math.floor(score/50);
+
+  // collisions
+  for(let o of obstacles){
+    if(collides(o)){
+      gameOver = true;
+      if(Math.floor(score) > highScore) highScore = Math.floor(score);
+    }
+  }
+}
+
+function draw(){
+  ctx.clearRect(0,0,W,H);
+  // sky & clouds
+  for(let c of clouds){ ctx.save(); ctx.globalAlpha=0.95; ctx.beginPath(); ctx.fillStyle='white'; ctx.ellipse(c.x, c.y, c.w, 24, 0, 0, Math.PI*2); ctx.fill(); ctx.restore(); }
+  // fields
+  ctx.fillStyle='#8fd36a'; ctx.fillRect(0, H-140, W, 80);
+  // trees
+  for(let t of trees){ drawTree(t.x, groundY-20, t.h); }
+  // ground
+  ctx.fillStyle='#6aa64a'; ctx.fillRect(0, groundY, W, H-groundY);
+  // track lines
+  ctx.strokeStyle='rgba(0,0,0,0.06)'; ctx.lineWidth=2; ctx.beginPath(); for(let i=0;i<60;i++){ ctx.moveTo(i*40 - ((performance.now()/20) % 40), groundY+10); ctx.lineTo(i*40+20 - ((performance.now()/20) % 40), groundY+10); } ctx.stroke();
+
+  // obstacles
+  for(let o of obstacles) o.draw();
+
+  // tractor
+  tractor.draw();
+
+  // debug hitbox (uncomment if needed)
+  // const hx = tractor.x+6, hy = tractor.y + (tractor.crouch ? 12 : 0), hw = tractor.w-12, hh = tractor.h - (tractor.crouch ? 18 : 0);
+  // ctx.strokeStyle='red'; ctx.strokeRect(hx, hy, hw, hh);
+
+  // HUD
+  ctx.fillStyle='rgba(0,0,0,0.75)'; ctx.font='18px sans-serif'; ctx.fillText('Score: ' + Math.floor(score), W-170, 30);
+  ctx.fillText('High: ' + Math.floor(highScore), W-170, 52);
+
+  if(gameOver){ ctx.fillStyle='rgba(0,0,0,0.6)'; ctx.font='24px sans-serif'; ctx.fillText('Игра окончена — нажмите R чтобы перезапустить', W/2-300, H/2); }
+}
+
+function drawTree(x,y,h){
+  ctx.save();
+  ctx.fillStyle='#6b3f18'; roundRect(ctx,x+8,y-h/4,12,h/4,4,true,false);
+  ctx.fillStyle='#2f8f3a'; ctx.beginPath(); ctx.ellipse(x+14,y-h/2, h/2, h/3,0,0,Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(x+3,y-h/3, h/3, h/4,0,0,Math.PI*2); ctx.fill();
+  ctx.restore();
+}
+
+function resetGame(){
+  gameOver=false; obstacles=[]; score=0; speed = baseSpeed; tractor.y = groundY - tractor.h; tractor.vy=0; tractor.crouch=false;
+  lastSpawn = performance.now() - 600; // spawn soon
+}
+
+// init
+resetGame(); requestAnimationFrame(loop);
+// touch controls
+canvas.addEventListener('touchstart', (e)=>{ e.preventDefault(); jump(); });
+
+</script>
+</body>
+</html>
